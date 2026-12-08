@@ -7,6 +7,8 @@ from typing import Any
 
 import aiohttp
 
+from .timing import log_duration
+
 
 class RedfishError(Exception):
     """Redfish API error."""
@@ -52,9 +54,10 @@ class RedfishClient:
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
             if self._ssl is None:
-                self._ssl = await asyncio.get_running_loop().run_in_executor(
-                    None, self._build_ssl_context
-                )
+                with log_duration(f"redfish {self.host}", "build SSL context"):
+                    self._ssl = await asyncio.get_running_loop().run_in_executor(
+                        None, self._build_ssl_context
+                    )
             # Re-check: another task may have created it while we awaited.
             if self._session is not None and not self._session.closed:
                 return self._session
@@ -79,28 +82,32 @@ class RedfishClient:
 
     async def _request_json(self, path: str, label: str) -> dict[str, Any]:
         normalized = path if path.startswith("/") else f"{self._base_path}/{path}"
-        session = await self._ensure_session()
-        try:
-            async with session.get(
-                normalized, headers={"Accept": "application/json"}
-            ) as resp:
-                if resp.status == 401:
-                    raise RedfishError(f"{label}: authentication failed (HTTP 401)")
-                if resp.status < 200 or resp.status >= 300:
-                    body = await resp.text()
-                    raise RedfishError(
-                        f"{label} failed (HTTP {resp.status}): {body[:240]}"
-                    )
-                return await resp.json(content_type=None)
-        except TimeoutError as exc:
-            raise RedfishError(
-                f"{label}: request to {self.host}:{self.port}{normalized} "
-                f"timed out after {self._timeout}s"
-            ) from exc
-        except aiohttp.ClientError as exc:
-            raise RedfishError(
-                f"{label}: {self.host}:{self.port}{normalized}: {exc}"
-            ) from exc
+        with log_duration(
+            f"redfish {self.host}", f"GET {normalized} ({label})"
+        ) as detail:
+            session = await self._ensure_session()
+            try:
+                async with session.get(
+                    normalized, headers={"Accept": "application/json"}
+                ) as resp:
+                    detail["status"] = str(resp.status)
+                    if resp.status == 401:
+                        raise RedfishError(f"{label}: authentication failed (HTTP 401)")
+                    if resp.status < 200 or resp.status >= 300:
+                        body = await resp.text()
+                        raise RedfishError(
+                            f"{label} failed (HTTP {resp.status}): {body[:240]}"
+                        )
+                    return await resp.json(content_type=None)
+            except TimeoutError as exc:
+                raise RedfishError(
+                    f"{label}: request to {self.host}:{self.port}{normalized} "
+                    f"timed out after {self._timeout}s"
+                ) from exc
+            except aiohttp.ClientError as exc:
+                raise RedfishError(
+                    f"{label}: {self.host}:{self.port}{normalized}: {exc}"
+                ) from exc
 
     # ------------------------------------------------------------------
     # Path resolution (cached)
@@ -108,7 +115,8 @@ class RedfishClient:
 
     async def _get_core_paths(self) -> dict[str, str]:
         if self._core_paths is None:
-            self._core_paths = await self._resolve_core_paths()
+            with log_duration(f"redfish {self.host}", "resolve core paths"):
+                self._core_paths = await self._resolve_core_paths()
         return self._core_paths
 
     async def _resolve_core_paths(self) -> dict[str, str]:
@@ -169,11 +177,15 @@ class RedfishClient:
 
     async def get_all_data(self) -> dict[str, Any]:
         """Fetch system, manager, thermal, and power data in one pass."""
-        paths = await self._get_core_paths()
-        system = await self._fetch_system(paths)
-        manager = await self._fetch_manager(paths)
-        thermal = await self._fetch_thermal(paths)
-        power = await self._fetch_power(paths)
+        target = f"redfish {self.host}"
+        with log_duration(target, "get_all_data"):
+            paths = await self._get_core_paths()
+            system = await self._fetch_system(paths)
+            manager = await self._fetch_manager(paths)
+            # The chassis resource links both Thermal and Power; fetch it once.
+            chassis = await self._request_json(paths["chassis"], "Chassis")
+            thermal = await self._fetch_thermal(chassis)
+            power = await self._fetch_power(chassis)
         return {
             "system": system,
             "manager": manager,
@@ -222,8 +234,7 @@ class RedfishClient:
             "command_shell_enabled": shell.get("ServiceEnabled", False),
         }
 
-    async def _fetch_thermal(self, paths: dict[str, str]) -> dict[str, Any]:
-        chassis = await self._request_json(paths["chassis"], "Chassis")
+    async def _fetch_thermal(self, chassis: dict[str, Any]) -> dict[str, Any]:
         thermal_path = _odata_id(chassis.get("Thermal"))
         if not thermal_path:
             return {"fans": [], "temperatures": []}
@@ -238,8 +249,7 @@ class RedfishClient:
         ]
         return {"fans": fans, "temperatures": temps}
 
-    async def _fetch_power(self, paths: dict[str, str]) -> dict[str, Any]:
-        chassis = await self._request_json(paths["chassis"], "Chassis")
+    async def _fetch_power(self, chassis: dict[str, Any]) -> dict[str, Any]:
         power_path = _odata_id(chassis.get("Power"))
         if not power_path:
             return {"power_control": None, "power_supplies": []}

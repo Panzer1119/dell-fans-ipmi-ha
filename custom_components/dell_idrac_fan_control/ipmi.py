@@ -10,6 +10,8 @@ from typing import Any, Callable
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from .timing import log_duration
+
 # ---------------------------------------------------------------------------
 # Protocol constants
 # ---------------------------------------------------------------------------
@@ -448,12 +450,15 @@ class _Session:
         self._proto.add(_on)
         assert self._transport is not None
         self._transport.sendto(pkt, (self._host, self._port))
-        try:
-            return await asyncio.wait_for(fut, self._timeout)
-        except asyncio.TimeoutError as exc:
-            raise IpmiError(f"{label} timed out ({self._timeout}s)") from exc
-        finally:
-            self._proto.remove(_on)
+        with log_duration(
+            f"ipmi {self._host}", f"{label} [{self._prof['name']}]"
+        ):
+            try:
+                return await asyncio.wait_for(fut, self._timeout)
+            except asyncio.TimeoutError as exc:
+                raise IpmiError(f"{label} timed out ({self._timeout}s)") from exc
+            finally:
+                self._proto.remove(_on)
 
     # -- crypto helpers ----------------------------------------------------
 
@@ -529,10 +534,13 @@ class IpmiClient:
                 prof,
             )
             try:
-                await sess.connect()
-                result = await action(sess)
-                await sess.close()
-                return result
+                with log_duration(
+                    f"ipmi {self._host}", f"session attempt [{prof['name']}]"
+                ):
+                    await sess.connect()
+                    result = await action(sess)
+                    await sess.close()
+                    return result
             except Exception as exc:
                 last_err = exc
                 await sess.close_safe()

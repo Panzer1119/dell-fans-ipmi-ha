@@ -10,6 +10,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .ipmi import IpmiClient, IpmiError
 from .redfish import RedfishClient, RedfishError
+from .timing import log_duration
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,7 +34,8 @@ class TelemetryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
-            return await self.client.get_all_data()
+            with log_duration(f"telemetry {self.client.host}", "coordinator update"):
+                return await self.client.get_all_data()
         except RedfishError as exc:
             raise UpdateFailed(str(exc)) from exc
 
@@ -59,7 +61,8 @@ class FanControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
-            dev = await self.client.get_device_id()
+            with log_duration(f"fan_control {self.client.host}", "coordinator update"):
+                dev = await self.client.get_device_id()
             return {
                 "connection_ok": True,
                 "device_info": dev,
