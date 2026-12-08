@@ -521,6 +521,7 @@ class IpmiClient:
     async def _with_session(
         self, action: Callable[[_Session], Any]
     ) -> dict[str, Any]:
+        errors: list[str] = []
         last_err: Exception | None = None
         for prof in _CIPHER_PROFILES:
             sess = _Session(
@@ -543,8 +544,10 @@ class IpmiClient:
                     return result
             except Exception as exc:
                 last_err = exc
+                # Messages are protocol/timeout text only (no credentials).
+                errors.append(f"{prof['name']}: {exc}")
                 await sess.close_safe()
-        raise IpmiError(str(last_err)) from last_err
+        raise IpmiError("; ".join(errors)) from last_err
 
     @staticmethod
     async def _cmd_device_id(s: _Session) -> dict[str, Any]:

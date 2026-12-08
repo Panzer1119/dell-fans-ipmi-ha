@@ -58,11 +58,15 @@ class FanControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.client = client
         self._mode: str = "unknown"
         self._speed: int | None = None
+        self._probe_failing = False
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
             with log_duration(f"fan_control {self.client.host}", "coordinator update"):
                 dev = await self.client.get_device_id()
+            if self._probe_failing:
+                _LOGGER.info("IPMI probe for %s recovered", self.client.host)
+                self._probe_failing = False
             return {
                 "connection_ok": True,
                 "device_info": dev,
@@ -71,7 +75,19 @@ class FanControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "error": None,
             }
         except IpmiError as exc:
-            _LOGGER.debug("IPMI probe failed: %s", exc)
+            # Degraded mode by design: telemetry keeps working and the
+            # failure is exposed via entity attributes. Warn once per outage
+            # (not every poll) so it is visible without log spam.
+            if not self._probe_failing:
+                _LOGGER.warning(
+                    "IPMI probe for %s failed; fan control unavailable until "
+                    "it recovers: %s",
+                    self.client.host,
+                    exc,
+                )
+                self._probe_failing = True
+            else:
+                _LOGGER.debug("IPMI probe for %s still failing: %s", self.client.host, exc)
             return {
                 "connection_ok": False,
                 "device_info": None,

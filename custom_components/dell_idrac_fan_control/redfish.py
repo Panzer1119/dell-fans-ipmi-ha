@@ -10,6 +10,11 @@ import aiohttp
 from .timing import log_duration
 
 
+# iDRAC7/8 web servers are slow and limit concurrent sessions, so keep the
+# number of in-flight requests per server small.
+MAX_CONCURRENT_REQUESTS = 2
+
+
 class RedfishError(Exception):
     """Redfish API error."""
 
@@ -39,6 +44,7 @@ class RedfishClient:
         self._ssl: ssl.SSLContext | None = None
         self._session: aiohttp.ClientSession | None = None
         self._core_paths: dict[str, str] | None = None
+        self._request_slots = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 
     # ------------------------------------------------------------------
     # Session helpers
@@ -82,32 +88,37 @@ class RedfishClient:
 
     async def _request_json(self, path: str, label: str) -> dict[str, Any]:
         normalized = path if path.startswith("/") else f"{self._base_path}/{path}"
-        with log_duration(
-            f"redfish {self.host}", f"GET {normalized} ({label})"
-        ) as detail:
-            session = await self._ensure_session()
-            try:
-                async with session.get(
-                    normalized, headers={"Accept": "application/json"}
-                ) as resp:
-                    detail["status"] = str(resp.status)
-                    if resp.status == 401:
-                        raise RedfishError(f"{label}: authentication failed (HTTP 401)")
-                    if resp.status < 200 or resp.status >= 300:
-                        body = await resp.text()
-                        raise RedfishError(
-                            f"{label} failed (HTTP {resp.status}): {body[:240]}"
-                        )
-                    return await resp.json(content_type=None)
-            except TimeoutError as exc:
-                raise RedfishError(
-                    f"{label}: request to {self.host}:{self.port}{normalized} "
-                    f"timed out after {self._timeout}s"
-                ) from exc
-            except aiohttp.ClientError as exc:
-                raise RedfishError(
-                    f"{label}: {self.host}:{self.port}{normalized}: {exc}"
-                ) from exc
+        # The slot is taken before timing starts so logged durations and the
+        # aiohttp timeout measure the request itself, not time spent queued.
+        async with self._request_slots:
+            with log_duration(
+                f"redfish {self.host}", f"GET {normalized} ({label})"
+            ) as detail:
+                session = await self._ensure_session()
+                try:
+                    async with session.get(
+                        normalized, headers={"Accept": "application/json"}
+                    ) as resp:
+                        detail["status"] = str(resp.status)
+                        if resp.status == 401:
+                            raise RedfishError(
+                                f"{label}: authentication failed (HTTP 401)"
+                            )
+                        if resp.status < 200 or resp.status >= 300:
+                            body = await resp.text()
+                            raise RedfishError(
+                                f"{label} failed (HTTP {resp.status}): {body[:240]}"
+                            )
+                        return await resp.json(content_type=None)
+                except TimeoutError as exc:
+                    raise RedfishError(
+                        f"{label}: request to {self.host}:{self.port}{normalized} "
+                        f"timed out after {self._timeout}s"
+                    ) from exc
+                except aiohttp.ClientError as exc:
+                    raise RedfishError(
+                        f"{label}: {self.host}:{self.port}{normalized}: {exc}"
+                    ) from exc
 
     # ------------------------------------------------------------------
     # Path resolution (cached)
@@ -116,10 +127,15 @@ class RedfishClient:
     async def _get_core_paths(self) -> dict[str, str]:
         if self._core_paths is None:
             with log_duration(f"redfish {self.host}", "resolve core paths"):
-                self._core_paths = await self._resolve_core_paths()
+                self._core_paths, _ = await self._resolve_core_paths()
         return self._core_paths
 
-    async def _resolve_core_paths(self) -> dict[str, str]:
+    async def _resolve_core_paths(self) -> tuple[dict[str, str], dict[str, Any]]:
+        """Discover resource paths; also return the System payload fetched.
+
+        The payload is the same GET used for system telemetry, so the caller
+        may use it for the refresh that triggered discovery (and only that).
+        """
         root = await self._request_json(self._base_path, "Service root")
         systems_path = _odata_id(root.get("Systems"))
         managers_path = _odata_id(root.get("Managers"))
@@ -143,11 +159,12 @@ class RedfishClient:
         if not chassis_path:
             raise RedfishError("System does not expose a linked Chassis")
 
-        return {
+        paths = {
             "system": system_path,
             "manager": manager_path,
             "chassis": chassis_path,
         }
+        return paths, system
 
     async def _first_member(
         self, collection_path: str, label: str, preferred: str | None = None
@@ -176,16 +193,39 @@ class RedfishClient:
         return await self.get_system_summary()
 
     async def get_all_data(self) -> dict[str, Any]:
-        """Fetch system, manager, thermal, and power data in one pass."""
+        """Fetch system, manager, thermal, and power data in one pass.
+
+        Independent resources are fetched concurrently (bounded by
+        ``MAX_CONCURRENT_REQUESTS``). Thermal and power depend on the Chassis
+        resource, so they run in a second stage.
+        """
         target = f"redfish {self.host}"
         with log_duration(target, "get_all_data"):
-            paths = await self._get_core_paths()
-            system = await self._fetch_system(paths)
-            manager = await self._fetch_manager(paths)
-            # The chassis resource links both Thermal and Power; fetch it once.
-            chassis = await self._request_json(paths["chassis"], "Chassis")
-            thermal = await self._fetch_thermal(chassis)
-            power = await self._fetch_power(chassis)
+            system_raw: dict[str, Any] | None = None
+            if self._core_paths is None:
+                with log_duration(target, "resolve core paths"):
+                    paths, system_raw = await self._resolve_core_paths()
+                self._core_paths = paths
+            else:
+                paths = self._core_paths
+
+            if system_raw is not None:
+                # Fetched moments ago by discovery for this very refresh.
+                manager, chassis = await _gather_all(
+                    self._fetch_manager(paths),
+                    self._request_json(paths["chassis"], "Chassis"),
+                )
+                system = _parse_system(system_raw)
+            else:
+                system, manager, chassis = await _gather_all(
+                    self._fetch_system(paths),
+                    self._fetch_manager(paths),
+                    self._request_json(paths["chassis"], "Chassis"),
+                )
+            # Thermal and Power are linked from the (single) Chassis payload.
+            thermal, power = await _gather_all(
+                self._fetch_thermal(chassis), self._fetch_power(chassis)
+            )
         return {
             "system": system,
             "manager": manager,
@@ -194,32 +234,18 @@ class RedfishClient:
         }
 
     async def get_system_summary(self) -> dict[str, Any]:
-        paths = await self._get_core_paths()
-        return await self._fetch_system(paths)
+        if self._core_paths is None:
+            with log_duration(f"redfish {self.host}", "resolve core paths"):
+                self._core_paths, system_raw = await self._resolve_core_paths()
+            return _parse_system(system_raw)
+        return await self._fetch_system(self._core_paths)
 
     # ------------------------------------------------------------------
     # Internal fetch helpers
     # ------------------------------------------------------------------
 
     async def _fetch_system(self, paths: dict[str, str]) -> dict[str, Any]:
-        s = await self._request_json(paths["system"], "System")
-        proc = s.get("ProcessorSummary") or {}
-        mem = s.get("MemorySummary") or {}
-        return {
-            "id": s.get("Id", ""),
-            "name": s.get("Name", ""),
-            "manufacturer": s.get("Manufacturer", ""),
-            "model": s.get("Model", ""),
-            "host_name": s.get("HostName", ""),
-            "power_state": s.get("PowerState", ""),
-            "bios_version": s.get("BiosVersion", ""),
-            "serial_number": s.get("SerialNumber", ""),
-            "service_tag": s.get("SKU") or None,
-            "cpu_model": proc.get("Model", ""),
-            "cpu_count": proc.get("Count"),
-            "total_memory_gib": mem.get("TotalSystemMemoryGiB"),
-            "status": _parse_status(s.get("Status")),
-        }
+        return _parse_system(await self._request_json(paths["system"], "System"))
 
     async def _fetch_manager(self, paths: dict[str, str]) -> dict[str, Any]:
         m = await self._request_json(paths["manager"], "Manager")
@@ -267,6 +293,43 @@ class RedfishClient:
 # ------------------------------------------------------------------
 # Parsing helpers
 # ------------------------------------------------------------------
+
+
+async def _gather_all(*coros: Any) -> list[Any]:
+    """Run coroutines concurrently; on the first failure cancel the rest.
+
+    The first exception (including cancellation of the caller) propagates
+    after every sibling task has been cancelled and awaited, so no request is
+    left running in the background.
+    """
+    tasks = [asyncio.ensure_future(c) for c in coros]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+def _parse_system(s: dict[str, Any]) -> dict[str, Any]:
+    proc = s.get("ProcessorSummary") or {}
+    mem = s.get("MemorySummary") or {}
+    return {
+        "id": s.get("Id", ""),
+        "name": s.get("Name", ""),
+        "manufacturer": s.get("Manufacturer", ""),
+        "model": s.get("Model", ""),
+        "host_name": s.get("HostName", ""),
+        "power_state": s.get("PowerState", ""),
+        "bios_version": s.get("BiosVersion", ""),
+        "serial_number": s.get("SerialNumber", ""),
+        "service_tag": s.get("SKU") or None,
+        "cpu_model": proc.get("Model", ""),
+        "cpu_count": proc.get("Count"),
+        "total_memory_gib": mem.get("TotalSystemMemoryGiB"),
+        "status": _parse_status(s.get("Status")),
+    }
 
 
 def _odata_id(obj: Any) -> str | None:
