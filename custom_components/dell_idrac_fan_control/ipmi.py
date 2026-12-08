@@ -487,6 +487,10 @@ class IpmiClient:
         self._pw = password.encode()
         self._timeout = timeout
 
+    @property
+    def host(self) -> str:
+        return self._host
+
     async def get_device_id(self) -> dict[str, Any]:
         return await self._with_session(self._cmd_device_id)
 

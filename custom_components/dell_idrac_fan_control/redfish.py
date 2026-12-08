@@ -1,6 +1,7 @@
 """Redfish API client for Dell iDRAC."""
 from __future__ import annotations
 
+import asyncio
 import ssl
 from typing import Any
 
@@ -31,14 +32,9 @@ class RedfishClient:
         self._base_path = base_path.rstrip("/") or "/redfish/v1"
         self._timeout = timeout
 
-        if allow_insecure_tls:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            self._ssl: ssl.SSLContext | None = ctx
-        else:
-            self._ssl = None
-
+        self._allow_insecure_tls = allow_insecure_tls
+        # Built lazily in an executor: loading CA certs blocks the event loop.
+        self._ssl: ssl.SSLContext | None = None
         self._session: aiohttp.ClientSession | None = None
         self._core_paths: dict[str, str] | None = None
 
@@ -46,8 +42,22 @@ class RedfishClient:
     # Session helpers
     # ------------------------------------------------------------------
 
-    def _ensure_session(self) -> aiohttp.ClientSession:
+    def _build_ssl_context(self) -> ssl.SSLContext:
+        ctx = ssl.create_default_context()
+        if self._allow_insecure_tls:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
+            if self._ssl is None:
+                self._ssl = await asyncio.get_running_loop().run_in_executor(
+                    None, self._build_ssl_context
+                )
+            # Re-check: another task may have created it while we awaited.
+            if self._session is not None and not self._session.closed:
+                return self._session
             connector = aiohttp.TCPConnector(ssl=self._ssl)
             self._session = aiohttp.ClientSession(
                 base_url=f"https://{self.host}:{self.port}",
@@ -69,7 +79,7 @@ class RedfishClient:
 
     async def _request_json(self, path: str, label: str) -> dict[str, Any]:
         normalized = path if path.startswith("/") else f"{self._base_path}/{path}"
-        session = self._ensure_session()
+        session = await self._ensure_session()
         try:
             async with session.get(
                 normalized, headers={"Accept": "application/json"}
@@ -82,8 +92,15 @@ class RedfishClient:
                         f"{label} failed (HTTP {resp.status}): {body[:240]}"
                     )
                 return await resp.json(content_type=None)
+        except TimeoutError as exc:
+            raise RedfishError(
+                f"{label}: request to {self.host}:{self.port}{normalized} "
+                f"timed out after {self._timeout}s"
+            ) from exc
         except aiohttp.ClientError as exc:
-            raise RedfishError(f"{label}: {exc}") from exc
+            raise RedfishError(
+                f"{label}: {self.host}:{self.port}{normalized}: {exc}"
+            ) from exc
 
     # ------------------------------------------------------------------
     # Path resolution (cached)

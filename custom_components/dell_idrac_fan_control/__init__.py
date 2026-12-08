@@ -61,9 +61,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     telemetry = TelemetryCoordinator(hass, redfish, scan_interval)
     fan_control = FanControlCoordinator(hass, ipmi, scan_interval)
 
-    await telemetry.async_config_entry_first_refresh()
-    # Fan control coordinator is resilient — never raises UpdateFailed
-    await fan_control.async_config_entry_first_refresh()
+    try:
+        await telemetry.async_config_entry_first_refresh()
+        # Fan control coordinator is resilient — never raises UpdateFailed
+        await fan_control.async_config_entry_first_refresh()
+    except BaseException:
+        # Includes CancelledError: release the session, then re-raise.
+        await redfish.close()
+        raise
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
         "redfish": redfish,
@@ -81,7 +86,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload integration when options change."""
-    await hass.config_entries.async_reload(entry.entry_id)
+    # Schedule instead of awaiting so the listener task does not block
+    # shutdown while a slow setup/teardown runs.
+    hass.config_entries.async_schedule_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

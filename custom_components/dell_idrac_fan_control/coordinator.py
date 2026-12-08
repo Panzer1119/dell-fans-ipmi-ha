@@ -26,7 +26,7 @@ class TelemetryCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         super().__init__(
             hass,
             _LOGGER,
-            name="Dell iDRAC Telemetry",
+            name=f"Dell iDRAC Telemetry ({client.host})",
             update_interval=timedelta(seconds=scan_interval),
         )
         self.client = client
@@ -50,7 +50,7 @@ class FanControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         super().__init__(
             hass,
             _LOGGER,
-            name="Dell iDRAC Fan Control",
+            name=f"Dell iDRAC Fan Control ({client.host})",
             update_interval=timedelta(seconds=scan_interval),
         )
         self.client = client
